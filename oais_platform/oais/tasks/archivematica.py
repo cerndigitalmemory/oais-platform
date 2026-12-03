@@ -498,9 +498,11 @@ def resource_check(task, current_step, archive):
         instance_current_size_bytes = (
             Step.objects.filter(
                 step_type=locked_archive_step_type,
-                status__in=[Status.IN_PROGRESS, Status.SUBMITTED],
+                status__in=[Status.ASSIGNED, Status.IN_PROGRESS, Status.SUBMITTED],
                 input_data_json__archivematica_instance=am_instance,
-            ).aggregate(total_size=models.Sum("archive__sip_size"))["total_size"]
+            )
+            .exclude(pk=current_step.pk)
+            .aggregate(total_size=models.Sum("archive__sip_size"))["total_size"]
             or 0
         )
         if (
