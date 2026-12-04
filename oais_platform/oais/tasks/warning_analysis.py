@@ -26,7 +26,7 @@ def warning_analysis(self, archive_id, step_id):
     blocking_warnings = []
     for warning in warnings:
         if warning.get("task") == "Identify file format":
-            is_blocking, warning = analyze_identify_file_format_warning(warning)
+            is_blocking, warning = classify_identify_file_format_warning(warning)
         else:
             is_blocking = True
 
@@ -56,7 +56,12 @@ def warning_analysis(self, archive_id, step_id):
     }
 
 
-def analyze_identify_file_format_warning(warning):
+def classify_identify_file_format_warning(warning):
+    """
+    Returns a tuple (is_blocking, warning):
+        is_blocking: whether the warning needs manual intervention
+        warning: the warning enriched with extra details
+    """
     filenames = warning.get("filenames")
     if not filenames:
         return True, warning
@@ -77,6 +82,7 @@ def analyze_identify_file_format_warning(warning):
 
 
 def has_recognized_extension(filename):
+    """Return True if the filename's extension is in RECOGNIZED_FILE_EXTENSIONS."""
     if not filename:
         return False
     return os.path.splitext(filename)[1].lower() in RECOGNIZED_FILE_EXTENSIONS
