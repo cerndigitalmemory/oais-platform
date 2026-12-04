@@ -26,12 +26,14 @@ def warning_analysis(self, archive_id, step_id):
     blocking_warnings = []
     for warning in warnings:
         if warning.get("task") == "Identify file format":
-            if has_recognized_extensions(warning.get("filenames")):
-                non_blocking_warnings.append(warning)
-            else:
-                blocking_warnings.append(warning)
+            is_blocking, warning = classify_identify_file_format_warning(warning)
         else:
+            is_blocking = True
+
+        if is_blocking:
             blocking_warnings.append(warning)
+        else:
+            non_blocking_warnings.append(warning)
 
     if blocking_warnings:
         logger.info(
@@ -54,13 +56,33 @@ def warning_analysis(self, archive_id, step_id):
     }
 
 
-def has_recognized_extensions(filenames):
+def classify_identify_file_format_warning(warning):
+    """
+    Returns a tuple (is_blocking, warning):
+        is_blocking: whether the warning needs manual intervention
+        warning: the warning enriched with extra details
+    """
+    filenames = warning.get("filenames")
     if not filenames:
+        return True, warning
+
+    unrecognized_filenames = [
+        filename for filename in filenames if not has_recognized_extension(filename)
+    ]
+    if not unrecognized_filenames:
+        return False, warning
+
+    return True, {
+        **warning,
+        "filenames": unrecognized_filenames,
+        "unrecognized_count": len(unrecognized_filenames),
+        "recognized_count": len(filenames) - len(unrecognized_filenames),
+        "accepted_extensions": RECOGNIZED_FILE_EXTENSIONS,
+    }
+
+
+def has_recognized_extension(filename):
+    """Return True if the filename's extension is in RECOGNIZED_FILE_EXTENSIONS."""
+    if not filename:
         return False
-    for filename in filenames:
-        if not filename:
-            return False
-        extension = os.path.splitext(filename)[1].lower()
-        if extension not in RECOGNIZED_FILE_EXTENSIONS:
-            return False
-    return True
+    return os.path.splitext(filename)[1].lower() in RECOGNIZED_FILE_EXTENSIONS
