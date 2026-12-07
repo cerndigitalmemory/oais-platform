@@ -1022,6 +1022,10 @@ def start_am_transfers(self, chord_results=None):
     else:
         logger.info("No assigned waiting Archivematica steps to start")
 
+    if not am_instance_task_capacity:
+        logger.info("No remaining capacity, skipping unassigned waiting steps.")
+        return
+
     waiting_steps = (
         Step.objects.filter(
             step_type=step_type,
