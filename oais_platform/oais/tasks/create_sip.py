@@ -52,7 +52,7 @@ def harvest(self, archive_id, step_id):
         logger.warning(
             f"Archive {archive.id} does not have file size set, skipping size checks."
         )
-        step.set_status(Status.IN_PROGRESS)
+        _set_harvest_in_progress(step)
     else:
         retry = False
         with transaction.atomic():
@@ -91,7 +91,7 @@ def harvest(self, archive_id, step_id):
                 )
                 retry = True
             else:
-                step.set_status(Status.IN_PROGRESS)
+                _set_harvest_in_progress(step)
 
         if retry:
             raise self.retry(
@@ -222,6 +222,14 @@ def upload_cleanup(self):
             logger.error(f"Error deleting directory {dir_path}: {e}")
 
 
+def _set_harvest_in_progress(step):
+    """
+    Set the step in progress and clear output data left over from a previous retry attempt.
+    """
+    step.set_status(Status.IN_PROGRESS)
+    step.set_output_data({})
+
+
 def _handle_bagit_error(task, archive_id, step, bagit_result):
     """
     Checks the bagit_result for errors and handles retries for specific HTTP error codes.
@@ -262,7 +270,8 @@ def _handle_bagit_error(task, archive_id, step, bagit_result):
             step.set_output_data(
                 {
                     "status": 0,
-                    "errormsg": f"Retrying in {RETRY_INTERVAL_MINUTES} minutes (bagit-create error)",
+                    "message": f"Retrying in {RETRY_INTERVAL_MINUTES} minutes (bagit-create error)",
+                    "details": error_msg,
                 }
             )
             raise task.retry(

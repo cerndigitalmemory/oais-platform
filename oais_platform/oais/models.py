@@ -573,7 +573,10 @@ class Step(models.Model):
     output_data = models.TextField(null=True, default=None)
     output_data_json = models.JSONField(default=dict, null=True)
     failure_type = models.CharField(
-        max_length=50, choices=StepFailureType.choices, null=True, default=None
+        max_length=50,
+        choices=StepFailureType.choices,
+        null=True,
+        blank=True,
     )
 
     objects = StepManager()
