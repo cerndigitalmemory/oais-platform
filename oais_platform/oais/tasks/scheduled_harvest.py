@@ -167,8 +167,9 @@ def batch_harvest(self, batch_id):
         logger.warning(
             f"System user({user.username}) does not have API key set for the given source."
         )
+    stop_batch_on_fail = batch.harvest_run.batch_size > 1
 
-    if batch.harvest_run.batches.filter(
+    if stop_batch_on_fail and batch.harvest_run.batches.filter(
         status__in=[
             BatchStatus.FAILED,
             BatchStatus.BLOCKED,
@@ -231,7 +232,9 @@ def finalize_batch(self, results, batch_id):
         logger.error(f"HarvestBatch with id {batch_id} does not exist.")
         return
 
-    if batch.status in [BatchStatus.BLOCKED, BatchStatus.FAILED]:
+    stop_batch_on_fail = batch.harvest_run.batch_size > 1
+
+    if stop_batch_on_fail and batch.status in [BatchStatus.BLOCKED, BatchStatus.FAILED]:
         logger.error(
             f"Batch {batch_id} had a blocking error, further batches will not be processed."
         )
@@ -250,7 +253,8 @@ def finalize_batch(self, results, batch_id):
                         f"Batch {batch_id} had all archives failed the SIP creation. Halting further batches. Skipped count: {batch.skipped_count}"
                     )
                     batch.set_status(BatchStatus.FAILED)
-                    return
+                    if stop_batch_on_fail:
+                        return
                 logger.warning(
                     f"Batch {batch_id}: {none_state_archive.count()} archives had no SIP: {list(none_state_archive.values_list('recid', flat=True))}."
                 )
