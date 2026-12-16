@@ -169,12 +169,15 @@ def batch_harvest(self, batch_id):
         )
     stop_batch_on_fail = batch.harvest_run.batch_size > 1
 
-    if stop_batch_on_fail and batch.harvest_run.batches.filter(
-        status__in=[
-            BatchStatus.FAILED,
-            BatchStatus.BLOCKED,
-        ]  # Failed in case all last steps failed, blocked by manual intervention
-    ).exists():
+    if (
+        stop_batch_on_fail
+        and batch.harvest_run.batches.filter(
+            status__in=[
+                BatchStatus.FAILED,
+                BatchStatus.BLOCKED,
+            ]  # Failed in case all last steps failed, blocked by manual intervention
+        ).exists()
+    ):
         logger.error(
             f"Harvest run {batch.harvest_run.id} has a blocked/failed batch, further batches will not be processed."
         )
