@@ -164,7 +164,7 @@ def fts_delegate(self):
 
 def _get_cta_path(archive):
     am_instance = ArchivematicaInstance.objects.filter(
-        name=archive.archivematica_instance_id, enabled=True
+        name=archive.archivematica_instance_id
     ).first()
     if not am_instance:
         raise ValueError(
