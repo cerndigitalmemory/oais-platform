@@ -123,10 +123,7 @@ def _run_harvest(task, archive_id, step):
             name=StepName.HARVEST
         )
         step.refresh_from_db()
-        if (
-            step.status != Status.SUBMITTED
-            or step.celery_task_id != task.request.id
-        ):
+        if step.status != Status.SUBMITTED or step.celery_task_id != task.request.id:
             logger.warning(
                 f"Step {step.id} is in status {step.status} with task {step.celery_task_id}, not starting a harvest"
             )
