@@ -21,7 +21,6 @@ from oais_platform.oais.models import (
     Status,
     Step,
     StepName,
-    StepType,
 )
 
 FILTER_TEST_CASES = [

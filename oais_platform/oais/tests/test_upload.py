@@ -112,7 +112,6 @@ class UploadTests(APITestCase):
             StepType.get_by_stepname(StepName.VALIDATION),
             latest_archive.id,
             latest_step.id,
-            False,
         )
         self.assertEqual(response.data["archive"], latest_archive.id)
         self.assertEqual(latest_archive.path_to_sip, expected_path)

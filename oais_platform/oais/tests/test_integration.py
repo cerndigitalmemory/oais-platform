@@ -4,8 +4,6 @@ from django.contrib.auth.models import User
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from oais_platform.oais.models import StepName, StepType
-
 
 class IntegrationAPITests(APITestCase):
     """Tests the integration of the API without using "reverse".

@@ -1,13 +1,14 @@
 import os
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from celery.exceptions import Retry
+from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from oais_platform.oais.enums import StepFailureType
 from oais_platform.oais.models import Archive, Status, Step, StepName, StepType
-from oais_platform.oais.tasks.create_sip import harvest
+from oais_platform.oais.tasks.create_sip import harvest, harvest_manager
 from oais_platform.oais.tests.am_utils import AM_INSTANCES
 from oais_platform.settings import (
     HARVEST_MAX_RETRY_COUNT,
@@ -78,7 +79,6 @@ class HarvestTest(APITestCase):
             StepType.get_by_stepname(StepName.VALIDATION),
             self.archive.id,
             self.archive.last_step.id,
-            False,
         )
 
     def test_harvest_file_size_exceeded(self):
@@ -176,6 +176,11 @@ class HarvestTest(APITestCase):
         self.step.refresh_from_db()
         self.assertEqual(self.step.status, Status.FAILED)
         self.assertEqual(self.step.step_type.current_size_bytes, 50)
+
+    def _run_harvest(self):
+        harvest.apply(args=[self.archive.id, self.step.id], task_id=TASK_ID, throw=True)
+        self.step.refresh_from_db()
+        return self.step.output_data_json
 
     def _create_with_current_size(self, size):
         archive = Archive.objects.create(

@@ -79,7 +79,6 @@ class UploadTaskTest(APITestCase):
             StepType.get_by_stepname(StepName.VALIDATION),
             self.archive.id,
             self.archive.last_step.id,
-            False,
         )
 
     def test_upload_missing_input_data(self, bagit_create):
