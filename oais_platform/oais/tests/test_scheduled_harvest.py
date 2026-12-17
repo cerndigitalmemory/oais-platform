@@ -285,36 +285,29 @@ class ScheduledHarvestTests(APITestCase):
     def test_batch_harvest_success(self):
         self.batch_setup()
         with patch(
-            "oais_platform.oais.tasks.scheduled_harvest.chord"
-        ) as mock_chord, patch(
             "oais_platform.oais.tasks.scheduled_harvest.execute_pipeline"
         ) as mock_execute_pipeline:
-            with self.assertLogs(level="INFO") as log:
-                mock_chord.return_value = MagicMock()
-                fake_step = MagicMock(name="step")
-                fake_sig = MagicMock(name="sig")
-                mock_execute_pipeline.return_value = (fake_step, fake_sig)
+            batch_harvest.apply(args=[self.batch.id])
+            self.batch.refresh_from_db()
+            self.assertEqual(self.batch.status, BatchStatus.IN_PROGRESS)
+            archives = self.batch.archives
+            self.assertEqual(archives.count(), 1)
+            archive = archives.first()
+            self.assertIn(
+                archive.id, self.collection.archives.values_list("id", flat=True)
+            )
+            self.assertEqual(archive.source, self.source.name)
+            step_names = [step[0] for step in archive.pipeline_steps]
+            self.assertEqual(step_names, self.pipeline)
+            mock_execute_pipeline.assert_called_once_with(archive.id)
 
-                batch_harvest.apply(args=[self.batch.id])
-                self.assertIn(
-                    "does not have API key set for the given source",
-                    log.output[0],
-                )
-                self.batch.refresh_from_db()
-                self.assertEqual(self.batch.status, BatchStatus.IN_PROGRESS)
-                archives = self.batch.archives
-                self.assertEqual(archives.count(), 1)
-                archive = archives.first()
-                self.assertIn(
-                    archive.id, self.collection.archives.values_list("id", flat=True)
-                )
-                self.assertEqual(archive.source, self.source.name)
-                step_names = [step[0] for step in archive.pipeline_steps]
-                self.assertEqual(step_names, self.pipeline)
-                mock_execute_pipeline.assert_called_once_with(
-                    archive.id, None, return_signature=True
-                )
-                mock_chord.assert_called_once_with([fake_sig])
+    def test_batch_harvest_already_started(self):
+        self.batch_setup()
+        self.batch.set_status(BatchStatus.IN_PROGRESS)
+        with self.assertLogs(level="ERROR") as log:
+            batch_harvest.apply(args=[self.batch.id])
+            self.assertIn("it will not be started again", log.output[0])
+            self.assertEqual(self.batch.archives.count(), 0)
 
     def test_batch_harvest_skip(self):
         a = Archive.objects.create(
@@ -331,12 +324,8 @@ class ScheduledHarvestTests(APITestCase):
         with self.assertLogs(level="INFO") as log:
             batch_harvest.apply(args=[self.batch.id])
             self.assertIn(
-                "does not have API key set for the given source",
-                log.output[0],
-            )
-            self.assertIn(
                 "already exists, skipping",
-                log.output[1],
+                log.output[0],
             )
             self.batch.refresh_from_db()
             self.assertEqual(self.batch.status, BatchStatus.COMPLETED)
@@ -365,15 +354,8 @@ class ScheduledHarvestTests(APITestCase):
         self.batch.pipeline = pipeline + [StepName.NOTIFY_SOURCE]
         self.batch.save()
         with patch(
-            "oais_platform.oais.tasks.scheduled_harvest.chord"
-        ) as mock_chord, patch(
             "oais_platform.oais.tasks.scheduled_harvest.execute_pipeline"
         ) as mock_execute_pipeline:
-            mock_chord.return_value = MagicMock()
-            fake_step = MagicMock(name="step")
-            fake_sig = MagicMock(name="sig")
-            mock_execute_pipeline.return_value = (fake_step, fake_sig)
-
             batch_harvest.apply(args=[self.batch.id])
             self.batch.refresh_from_db()
             self.assertEqual(self.batch.status, BatchStatus.IN_PROGRESS)
@@ -386,14 +368,11 @@ class ScheduledHarvestTests(APITestCase):
             self.assertEqual(archive.source, self.source.name)
             step_names = [step[0] for step in archive.pipeline_steps]
             self.assertEqual(step_names, self.pipeline)
-            mock_execute_pipeline.assert_called_once_with(
-                archive.id, None, return_signature=True
-            )
-            mock_chord.assert_called_once_with([fake_sig])
+            mock_execute_pipeline.assert_called_once_with(archive.id)
 
     def test_finalize_batch_does_not_exist(self):
         with self.assertLogs(level="ERROR") as log:
-            result = finalize_batch.apply(args=[None, 999])
+            result = finalize_batch.apply(args=[999])
             self.assertIn("HarvestBatch with id 999 does not exist.", log.output[0])
             self.assertIsNone(result.result)
 
@@ -402,7 +381,7 @@ class ScheduledHarvestTests(APITestCase):
         self.batch.status = BatchStatus.BLOCKED
         self.batch.save()
         with self.assertLogs(level="ERROR") as log:
-            result = finalize_batch.apply(args=[None, self.batch.id])
+            result = finalize_batch.apply(args=[self.batch.id])
             self.assertIn(
                 "had a blocking error, further batches will not be processed.",
                 log.output[0],
@@ -414,7 +393,7 @@ class ScheduledHarvestTests(APITestCase):
         a = self.create_batch_archive()
         self.create_batch_step(a, StepName.HARVEST, Status.FAILED)
         with self.assertLogs(level="ERROR") as log:
-            finalize_batch.apply(args=[None, self.batch.id])
+            finalize_batch.apply(args=[self.batch.id])
             self.assertIn("had all archives failed the SIP creation", log.output[0])
             self.batch.refresh_from_db()
             self.assertEqual(self.batch.status, BatchStatus.FAILED)
@@ -443,7 +422,7 @@ class ScheduledHarvestTests(APITestCase):
         b = self.create_batch_archive(recid="3")
         self.create_batch_step(b, StepName.HARVEST, Status.COMPLETED)
         with self.assertLogs(level="WARNING") as log:
-            finalize_batch.apply(args=[None, self.batch.id])
+            finalize_batch.apply(args=[self.batch.id])
             self.assertIn("1 archives had no SIP", log.output[0])
             self.assertIn("1 missing archives: {'2'}", log.output[1])
 

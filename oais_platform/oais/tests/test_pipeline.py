@@ -115,7 +115,6 @@ class PipelineTests(APITestCase):
             StepType.get_by_stepname(StepName.VALIDATION),
             self.archive.id,
             self.archive.last_step.id,
-            False,
         )
 
     def test_execute_pipeline_forbidden(self):
@@ -152,7 +151,6 @@ class PipelineTests(APITestCase):
             StepType.get_by_stepname(StepName.VALIDATION),
             self.archive.id,
             self.archive.last_step.id,
-            False,
         )
 
     @parameterized.expand(
@@ -231,12 +229,14 @@ class PipelineTests(APITestCase):
             self.assertEqual(
                 Archive.objects.get(pk=self.archive.id).last_step.id, latest_step.id
             )
-            mock_dispatch.assert_called_once_with(
-                StepType.get_by_stepname(input["pipeline"][0]),
-                self.archive.id,
-                latest_step.id,
-                False,
-            )
+            if input["pipeline"][0] == StepName.HARVEST:
+                mock_dispatch.assert_not_called()
+            else:
+                mock_dispatch.assert_called_once_with(
+                    StepType.get_by_stepname(input["pipeline"][0]),
+                    self.archive.id,
+                    latest_step.id,
+                )
 
     @patch("oais_platform.oais.tasks.pipeline_actions.dispatch_task")
     def test_step_disabled(self, mock_dispatch):
@@ -280,5 +280,4 @@ class PipelineTests(APITestCase):
             StepType.get_by_stepname(StepName.EXTRACT_TITLE),
             self.archive.id,
             latest_step.id,
-            False,
         )

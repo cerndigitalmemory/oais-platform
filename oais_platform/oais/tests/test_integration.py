@@ -109,9 +109,4 @@ class IntegrationAPITests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(len(response.data), 1)
 
-        mock_dispatch.assert_called_once_with(
-            StepType.get_by_stepname(StepName.HARVEST),
-            result["id"],
-            response.data[0]["id"],
-            False,
-        )
+        mock_dispatch.assert_not_called()

@@ -124,7 +124,6 @@ class AnnounceTests(APITestCase):
             StepType.get_by_stepname(StepName.ANNOUNCE),
             latest_archive_id,
             latest_step.id,
-            False,
         )
         self.assertEqual(latest_step.input_data_json["announce_path"], path_to_sip)
         self.assertEqual(latest_step.input_data_json["foldername"], foldername)

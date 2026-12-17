@@ -123,7 +123,6 @@ class BulkPipelineTests(APITestCase):
                 StepType.objects.filter(name=StepName.VALIDATION).first(),
                 archive.id,
                 archive.last_step.id,
-                False,
             )
 
     @patch("oais_platform.oais.tasks.pipeline_actions.run_step")

@@ -9,7 +9,13 @@ from oais_platform.oais.enums import StepFailureType
 from oais_platform.oais.models import Archive, Status, Step, StepName, StepType
 from oais_platform.oais.tasks.create_sip import harvest
 from oais_platform.oais.tests.am_utils import AM_INSTANCES
-from oais_platform.settings import SIP_STORE_BASEPATH
+from oais_platform.settings import (
+    HARVEST_MAX_RETRY_COUNT,
+    HARVEST_PROCESSING_TIME_LIMIT,
+    SIP_STORE_BASEPATH,
+)
+
+TASK_ID = "test_task_id"
 
 
 class HarvestTest(APITestCase):
@@ -20,9 +26,14 @@ class HarvestTest(APITestCase):
             original_file_size=100,
         )
         self.step = Step.objects.create(
-            archive=self.archive, step_name=StepName.HARVEST, status=Status.NOT_RUN
+            archive=self.archive,
+            step_name=StepName.HARVEST,
+            status=Status.SUBMITTED,
+            celery_task_id=TASK_ID,
         )
+        self.archive.set_last_step(self.step.id)
         self.step.step_type.size_limit_bytes = 200
+        self.step.step_type.concurrency_limit = 1
         self.step.step_type.save()
 
     @patch("oais_platform.oais.tasks.pipeline_actions.dispatch_task")
@@ -40,9 +51,7 @@ class HarvestTest(APITestCase):
         )
 
         with patch.object(Path, "rglob", return_value=[fake_file1]):
-            result = harvest.apply(
-                args=[self.archive.id, self.step.id], throw=True
-            ).get()
+            result = self._run_harvest()
         self.assertEqual(result["status"], 0)
         self.assertEqual(result["foldername"], sip_folder)
         self.assertEqual(result["artifact"]["artifact_name"], "SIP")
@@ -75,7 +84,7 @@ class HarvestTest(APITestCase):
     def test_harvest_file_size_exceeded(self):
         self.archive.set_original_file_size(self.step.step_type.size_limit_bytes + 100)
 
-        result = harvest.apply(args=[self.archive.id, self.step.id], throw=True).get()
+        result = self._run_harvest()
         self.assertEqual(result["status"], 1)
         self.assertEqual(result["errormsg"], "Record is too large to be harvested.")
         self.step.refresh_from_db()
@@ -88,29 +97,11 @@ class HarvestTest(APITestCase):
             self.step.step_type.size_limit_bytes - self.archive.original_file_size + 1
         )
 
-        with self.assertRaises(Retry):
-            harvest.apply(args=[self.archive.id, self.step.id], throw=True).get()
+        result = self._run_harvest()
+        self.assertIn("Aggregated file size limit reached", result["message"])
         self.step.refresh_from_db()
         self.assertEqual(self.step.status, Status.WAITING)
-        self.assertEqual(
-            self.step.step_type.current_size_bytes,
-            self.step.step_type.size_limit_bytes - self.archive.original_file_size + 1,
-        )
-
-    @patch("celery.app.task.Task.request")
-    def test_harvest_aggr_file_size_retries_exceeded(self, task_request):
-        self._create_with_current_size(
-            self.step.step_type.size_limit_bytes - self.archive.original_file_size + 1
-        )
-
-        task_request.id = "test_task_id"
-        task_request.retries = 10
-        result = harvest.apply(args=[self.archive.id, self.step.id], throw=True).get()
-        self.assertEqual(result["status"], 1)
-        self.assertIn("Max retries exceeded", result["errormsg"])
-        self.step.refresh_from_db()
-        self.assertEqual(self.step.status, Status.FAILED)
-        self.assertEqual(self.step.failure_type, StepFailureType.AGGR_SIZE_EXCEEDED)
+        self.assertNotIn("retry_count", self.step.input_data_json or {})
         self.assertEqual(
             self.step.step_type.current_size_bytes,
             self.step.step_type.size_limit_bytes - self.archive.original_file_size + 1,
@@ -125,7 +116,7 @@ class HarvestTest(APITestCase):
             "d05f759adf39458dab33ab21b6cd117e"
         )
 
-        result = harvest.apply(args=[self.archive.id, self.step.id], throw=True).get()
+        result = self._run_harvest()
         self.assertEqual(result["status"], 1)
         self.assertEqual(result["errormsg"], exc_msg)
         self.step.refresh_from_db()
@@ -143,7 +134,7 @@ class HarvestTest(APITestCase):
         exc_msg = "Metadata request was redirected"
         bagit_create.side_effect = RuntimeError(exc_msg)
 
-        result = harvest.apply(args=[self.archive.id, self.step.id], throw=True).get()
+        result = self._run_harvest()
         self.assertEqual(result["status"], 1)
         self.assertEqual(result["errormsg"], exc_msg)
         self.step.refresh_from_db()
@@ -154,20 +145,19 @@ class HarvestTest(APITestCase):
     def test_harvest_retry_failed(self, bagit_create):
         bagit_create.return_value = {"status": 1, "errormsg": "502 Bad Gateway"}
 
-        with self.assertRaises(Retry):
-            harvest.apply(args=[self.archive.id, self.step.id], throw=True).get()
+        self._run_harvest()
         self.step.refresh_from_db()
         self.assertEqual(self.step.status, Status.WAITING)
+        self.assertEqual(self.step.input_data_json["retry_count"], 1)
+        self.assertEqual(self.step.output_data_json["details"], "502 Bad Gateway")
         self.assertEqual(self.step.step_type.current_size_bytes, 0)
 
     @patch("bagit_create.main.process")
-    @patch("celery.app.task.Task.request")
-    def test_harvest_retries_exceeded(self, task_request, bagit_create):
+    def test_harvest_retries_exceeded(self, bagit_create):
         bagit_create.return_value = {"status": 1, "errormsg": "502 Bad Gateway"}
 
-        task_request.id = "test_task_id"
-        task_request.retries = 10
-        result = harvest.apply(args=[self.archive.id, self.step.id], throw=True).get()
+        self.step.set_input_data_field("retry_count", HARVEST_MAX_RETRY_COUNT)
+        result = self._run_harvest()
         self.assertEqual(result["status"], 1)
         self.assertIn("Max retries exceeded", result["errormsg"])
         self.step.refresh_from_db()
@@ -180,7 +170,7 @@ class HarvestTest(APITestCase):
         self._create_with_current_size(50)
         bagit_create.return_value = {"status": 1, "errormsg": "Error"}
 
-        result = harvest.apply(args=[self.archive.id, self.step.id], throw=True).get()
+        result = self._run_harvest()
         self.assertEqual(result["status"], 1)
         self.assertEqual(result["errormsg"], "Error")
         self.step.refresh_from_db()

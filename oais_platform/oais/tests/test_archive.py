@@ -626,12 +626,11 @@ class ArchiveTests(APITestCase):
         )
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.private_archive.refresh_from_db()
-        mock_dispatch.assert_called_once_with(
-            StepType.get_by_stepname(StepName.HARVEST),
-            self.private_archive.id,
-            self.private_archive.last_step.id,
-            False,
+        mock_dispatch.assert_not_called()
+        self.assertEqual(
+            self.private_archive.last_step.step_type.name, StepName.HARVEST
         )
+        self.assertEqual(self.private_archive.last_step.status, Status.WAITING)
         step = Step.objects.last()
         self.assertEqual(step.initiated_by_user, self.requester)
         self.assertEqual(step.initiated_by_harvest_batch, None)
@@ -665,27 +664,12 @@ class ArchiveTests(APITestCase):
             format="json",
         )
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(mock_dispatch.call_count, 2)
+        mock_dispatch.assert_not_called()
         self.private_archive.refresh_from_db()
         other_archive.refresh_from_db()
-        self.assertEqual(
-            mock_dispatch.mock_calls[0].args,
-            (
-                StepType.get_by_stepname(StepName.HARVEST),
-                self.private_archive.id,
-                self.private_archive.last_step.id,
-                False,
-            ),
-        )
-        self.assertEqual(
-            mock_dispatch.mock_calls[1].args,
-            (
-                StepType.get_by_stepname(StepName.HARVEST),
-                other_archive.id,
-                other_archive.last_step.id,
-                False,
-            ),
-        )
+        for archive in [self.private_archive, other_archive]:
+            self.assertEqual(archive.last_step.step_type.name, StepName.HARVEST)
+            self.assertEqual(archive.last_step.status, Status.WAITING)
         step = Step.objects.last()
         self.assertEqual(step.initiated_by_user, self.superuser)
         self.assertEqual(step.initiated_by_harvest_batch, None)
