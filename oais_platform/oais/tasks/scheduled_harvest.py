@@ -171,9 +171,7 @@ def batch_harvest(self, batch_id):
 
     blocking_statuses = [BatchStatus.BLOCKED]
     if stop_batch_on_fail:
-        blocking_statuses.append(
-            BatchStatus.FAILED
-        )
+        blocking_statuses.append(BatchStatus.FAILED)
 
     if batch.harvest_run.batches.filter(status__in=blocking_statuses).exists():
         logger.error(
