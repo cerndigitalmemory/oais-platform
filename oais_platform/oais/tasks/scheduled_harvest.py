@@ -169,15 +169,13 @@ def batch_harvest(self, batch_id):
         )
     stop_batch_on_fail = batch.harvest_run.batch_size > 1
 
-    if (
-        stop_batch_on_fail
-        and batch.harvest_run.batches.filter(
-            status__in=[
-                BatchStatus.FAILED,
-                BatchStatus.BLOCKED,
-            ]  # Failed in case all last steps failed, blocked by manual intervention
-        ).exists()
-    ):
+    blocking_statuses = [BatchStatus.BLOCKED]
+    if stop_batch_on_fail:
+        blocking_statuses.append(
+            BatchStatus.FAILED
+        )
+
+    if batch.harvest_run.batches.filter(status__in=blocking_statuses).exists():
         logger.error(
             f"Harvest run {batch.harvest_run.id} has a blocked/failed batch, further batches will not be processed."
         )
@@ -237,7 +235,9 @@ def finalize_batch(self, results, batch_id):
 
     stop_batch_on_fail = batch.harvest_run.batch_size > 1
 
-    if stop_batch_on_fail and batch.status in [BatchStatus.BLOCKED, BatchStatus.FAILED]:
+    if batch.status == BatchStatus.BLOCKED or (
+        stop_batch_on_fail and batch.status == BatchStatus.FAILED
+    ):
         logger.error(
             f"Batch {batch_id} had a blocking error, further batches will not be processed."
         )
@@ -252,14 +252,20 @@ def finalize_batch(self, results, batch_id):
         else:
             if none_state_archive.count() > 0:
                 if none_state_archive.count() == batch.archives.count():
-                    logger.error(
-                        f"Batch {batch_id} had all archives failed the SIP creation. Halting further batches. Skipped count: {batch.skipped_count}"
-                    )
                     batch.set_status(BatchStatus.FAILED)
                     if stop_batch_on_fail:
+                        logger.error(
+                            f"Batch {batch_id} had all archives failed the SIP creation. "
+                            f"Halting further batches. Skipped count: {batch.skipped_count}"
+                        )
                         return
+                    logger.error(
+                        f"Batch {batch_id} had all archives failed the SIP creation. "
+                        f"stop_batch_on_fail: {stop_batch_on_fail}. Continuing with the next batch. Skipped count: {batch.skipped_count}"
+                    )
                 logger.warning(
-                    f"Batch {batch_id}: {none_state_archive.count()} archives had no SIP: {list(none_state_archive.values_list('recid', flat=True))}."
+                    f"Batch {batch_id}: {none_state_archive.count()} archives had no SIP: "
+                    f"{list(none_state_archive.values_list('recid', flat=True))}."
                 )
             if batch.size != batch.archives.count():
                 recid_list = [
