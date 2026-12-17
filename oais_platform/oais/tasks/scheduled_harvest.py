@@ -1,8 +1,9 @@
 from datetime import datetime, timedelta, timezone
 
-from celery import chord, shared_task
+from celery import shared_task
 from celery.utils.log import get_task_logger
-from django.db.models import Q
+from django.db import transaction
+from django.db.models import Max, Q
 
 from oais_platform.oais.models import (
     ApiKey,
@@ -14,6 +15,8 @@ from oais_platform.oais.models import (
     HarvestRun,
     Profile,
     ScheduledHarvest,
+    Status,
+    Step,
     StepName,
 )
 from oais_platform.oais.sources.utils import get_source
@@ -156,75 +159,110 @@ def batch_harvest(self, batch_id):
         logger.error("System user does not exist - cannot execute batch harvest.")
         return
 
-    api_key = None
-    try:
-        batch = HarvestBatch.objects.get(id=batch_id)
-        api_key = ApiKey.objects.get(source=batch.harvest_run.source, user=user).key
-    except HarvestBatch.DoesNotExist:
-        logger.error(f"HarvestBatch with id {batch_id} does not exist.")
-        return
-    except ApiKey.DoesNotExist:
-        logger.warning(
-            f"System user({user.username}) does not have API key set for the given source."
-        )
-
-    if batch.harvest_run.batches.filter(
-        status__in=[
-            BatchStatus.FAILED,
-            BatchStatus.BLOCKED,
-        ]  # Failed in case all last steps failed, blocked by manual intervention
-    ).exists():
-        logger.error(
-            f"Harvest run {batch.harvest_run.id} has a blocked/failed batch, further batches will not be processed."
-        )
-        return
-
-    sigs = []
-    batch.set_status(BatchStatus.IN_PROGRESS)
-    for record in batch.records:
+    with transaction.atomic():
         try:
-            exists = _check_if_archive_exists(batch, record)
+            batch = HarvestBatch.objects.select_for_update().get(id=batch_id)
+        except HarvestBatch.DoesNotExist:
+            logger.error(f"HarvestBatch with id {batch_id} does not exist.")
+            return
 
-            if not exists:
-                archive = Archive.objects.create(
-                    recid=record["recid"],
-                    title=record["title"],
-                    source=batch.harvest_run.source.name,
-                    source_url=record["source_url"],
-                    requester=user,
-                    approver=user,
-                    original_file_size=record.get("file_size") or 0,
-                    version_timestamp=record.get("updated"),
-                )
-                batch.harvest_run.collection.add_archive(archive.id)
-                batch.add_archive(archive)
-
-                for step_name in batch.harvest_run.pipeline:
-                    archive.add_step_to_pipeline(step_name, harvest_batch=batch)
-
-                step, sig = execute_pipeline(archive.id, api_key, return_signature=True)
-                sigs.append(sig)
-            else:
-                logger.info(
-                    f"Archive with recid {record['recid']} already exists, skipping."
-                )
-                batch.increase_skipped_count()
-                record["skipped"] = True
-        except Exception as e:
+        if batch.harvest_run.batches.filter(
+            status__in=[
+                BatchStatus.FAILED,
+                BatchStatus.BLOCKED,
+            ]  # Failed in case all last steps failed, blocked by manual intervention
+        ).exists():
             logger.error(
-                f"Error while processing {record['recid']} from {batch.harvest_run.source.name}: {str(e)}"
+                f"Harvest run {batch.harvest_run.id} has a blocked/failed batch, further batches will not be processed."
             )
-    if len(sigs) > 0:
-        chord(sigs)(finalize_batch.s(batch_id=batch_id))
-    else:
-        finalize_batch.apply(args=[None, batch_id])
+            return
+
+        if batch.status != BatchStatus.PENDING:
+            logger.error(
+                f"HarvestBatch with id {batch_id} has status {batch.status}, it will not be started again."
+            )
+            return
+
+        batch.set_status(BatchStatus.IN_PROGRESS)
+
+        for record in batch.records:
+            try:
+                with transaction.atomic():
+                    exists = _check_if_archive_exists(batch, record)
+
+                    if not exists:
+                        archive = Archive.objects.create(
+                            recid=record["recid"],
+                            title=record["title"],
+                            source=batch.harvest_run.source.name,
+                            source_url=record["source_url"],
+                            requester=user,
+                            approver=user,
+                            original_file_size=record.get("file_size") or 0,
+                            version_timestamp=record.get("updated"),
+                        )
+                        batch.harvest_run.collection.add_archive(archive.id)
+                        batch.add_archive(archive)
+
+                        for step_name in batch.harvest_run.pipeline:
+                            archive.add_step_to_pipeline(step_name, harvest_batch=batch)
+
+                        execute_pipeline(archive.id)
+                    else:
+                        logger.info(
+                            f"Archive with recid {record['recid']} already exists, skipping."
+                        )
+                        batch.increase_skipped_count()
+                        record["skipped"] = True
+            except Exception as e:
+                logger.error(
+                    f"Error while processing {record['recid']} from {batch.harvest_run.source.name}: {str(e)}"
+                )
+
+        if batch.skipped_count == batch.size:
+            logger.info(f"Batch {batch_id} had all archives skipped.")
+            batch.set_status(BatchStatus.COMPLETED)
+
     logger.info(
         f"Batch {batch_id} of harvest run({batch.harvest_run.id}) has been started for {batch.harvest_run.source.name}."
     )
 
 
+def finalize_finished_batches():
+    harvest_runs = (
+        HarvestRun.objects.filter(batches__status=BatchStatus.PENDING)
+        .exclude(batches__status__in=[BatchStatus.FAILED, BatchStatus.BLOCKED])
+        .distinct()
+    )
+    for harvest_run in harvest_runs:
+        next_batch = harvest_run.get_next_pending_batch()
+        previous_batch = (
+            harvest_run.batches.filter(batch_number__lt=next_batch.batch_number)
+            .order_by("-batch_number")
+            .first()
+        )
+        if previous_batch and _is_batch_harvest_finished(previous_batch):
+            finalize_batch.delay(previous_batch.id)
+
+
+def _is_batch_harvest_finished(batch):
+    harvest_steps = Step.objects.filter(
+        initiated_by_harvest_batch=batch, step_type__name=StepName.HARVEST
+    )
+    if harvest_steps.filter(
+        status__in=[Status.WAITING, Status.SUBMITTED, Status.IN_PROGRESS]
+    ).exists():
+        return False
+
+    last_finish_date = harvest_steps.aggregate(Max("finish_date"))["finish_date__max"]
+    if last_finish_date is None:
+        return True
+    batch_delay = timedelta(minutes=batch.harvest_run.batch_delay_minutes)
+    return last_finish_date + batch_delay <= datetime.now(timezone.utc)
+
+
 @shared_task(name="finalize_batch", bind=True, ignore_result=True)
-def finalize_batch(self, results, batch_id):
+def finalize_batch(self, batch_id):
     try:
         batch = HarvestBatch.objects.get(id=batch_id)
     except HarvestBatch.DoesNotExist:
@@ -272,11 +310,9 @@ def finalize_batch(self, results, batch_id):
         next_batch = batch.harvest_run.get_next_pending_batch()
         if next_batch:
             logger.info(
-                f"Scheduling the next batch {next_batch.id} for {batch.harvest_run.source.name} in {batch.harvest_run.batch_delay_minutes} minutes."
+                f"Starting the next batch {next_batch.id} for {batch.harvest_run.source.name}."
             )
-            batch_harvest.apply_async(
-                (next_batch.id,), countdown=batch.harvest_run.batch_delay_minutes * 60
-            )
+            batch_harvest.delay(next_batch.id)
         else:
             logger.info(
                 f"All batches of harvest run({batch.harvest_run.id}) have been completed for {batch.harvest_run.source.name}."

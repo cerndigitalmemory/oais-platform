@@ -470,7 +470,7 @@ class StepType(models.Model):
             return (
                 Step.objects.filter(
                     step_type=self,
-                    status=Status.IN_PROGRESS,
+                    status__in=[Status.SUBMITTED, Status.IN_PROGRESS],
                 ).aggregate(total_size=models.Sum("archive__original_file_size"))[
                     "total_size"
                 ]

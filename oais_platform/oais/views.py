@@ -706,7 +706,7 @@ class ArchiveViewSet(viewsets.ReadOnlyModelViewSet, PaginationMixin):
                     Step.objects.create(
                         archive=archive,
                         step_name=StepName.HARVEST,
-                        status=Status.NOT_RUN,
+                        status=Status.WAITING,
                         initiated_by_user=request.user,
                     )
                 )

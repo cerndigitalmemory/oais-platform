@@ -96,6 +96,11 @@ CELERY_BEAT_SCHEDULE = {
         "schedule": crontab(minute="*/5"),
         "options": {"expires": 300},
     },
+    "harvest-manager": {
+        "task": "harvest_manager",
+        "schedule": crontab(minute="*"),
+        "options": {"expires": 60},
+    },
     "get-am-instances-versions": {
         "task": "get_am_instances_versions",
         "schedule": crontab(hour="*/1", minute=00),
@@ -377,6 +382,12 @@ AM_WAITING_TIME_LIMIT = 5
 AM_PROCESSING_TIME_LIMIT = 60  # in mins
 # How many times the SIP size is needed for processing in AM
 AM_DISK_USAGE_FACTOR = 3
+# Base waiting time before retrying a harvest, doubled on every retry (mins)
+HARVEST_RETRY_BASE_MINUTES = 1
+# Max number of retries for a harvest step
+HARVEST_MAX_RETRY_COUNT = 5
+# Max processing time of a harvest (to time out stuck in progress - mins)
+HARVEST_PROCESSING_TIME_LIMIT = 120
 # File extensions accepted even when Archivematica fails to identify their format
 RECOGNIZED_FILE_EXTENSIONS = [".root"]
 

@@ -3,24 +3,33 @@ import os
 import re
 import shutil
 import time
+import uuid
+from datetime import timedelta
 
 import bagit_create
-from celery import shared_task
+from celery import shared_task, states
 from celery.utils.log import get_task_logger
-from django.db import transaction
+from django.db import models, transaction
+from django.utils import timezone
 
+from oais_platform.celery import app
 from oais_platform.oais.enums import StepFailureType
 from oais_platform.oais.models import Archive, Status, Step, StepName, StepType
 from oais_platform.oais.tasks.pipeline_actions import finalize
+from oais_platform.oais.tasks.scheduled_harvest import finalize_finished_batches
 from oais_platform.oais.tasks.utils import (
     cleanup_empty_path,
     create_path_artifact,
     generate_directory_structure,
     get_api_key_for_step,
     get_failure_type_from_status_code,
+    set_and_return_error,
 )
 from oais_platform.settings import (
     BIC_WORKDIR,
+    HARVEST_MAX_RETRY_COUNT,
+    HARVEST_PROCESSING_TIME_LIMIT,
+    HARVEST_RETRY_BASE_MINUTES,
     LOCAL_UPLOAD_PATH,
     SIP_STORE_BASEPATH,
     UPLOAD_DELETION_CUTOFF_DAYS,
@@ -28,12 +37,49 @@ from oais_platform.settings import (
 
 logger = get_task_logger(__name__)
 
-RETRY_INTERVAL_MINUTES = 2
+ACTIVE_HARVEST_STATUSES = [Status.SUBMITTED, Status.IN_PROGRESS]
 
 
-@shared_task(
-    name="harvest", bind=True, ignore_result=True, after_return=finalize, max_retries=5
-)
+@shared_task(name="harvest_manager", bind=True, ignore_result=True)
+def harvest_manager(self):
+    """
+    Manage the tasks needed for harvesting:
+     - finalize harvest batches whose harvest steps are all finished
+     - check the submitted and in progress harvests and retry the timed out ones
+     - create tasks to start new harvests
+    """
+    logger.info("Running harvest manager...")
+    try:
+        finalize_finished_batches()
+    except Exception as err:
+        logger.error(f"Failed to finalize finished harvest batches: {err}")
+
+    step_type = StepType.objects.get(name=StepName.HARVEST)
+
+    try:
+        current_harvests_count = _check_in_progress_harvests()
+    except Exception as err:
+        logger.error(f"Failed to check ongoing harvests: {err}")
+        return
+
+    if step_type.concurrency_limit is None:
+        logger.warning(
+            "Harvest step type has no concurrency limit set. No new harvests will be triggered."
+        )
+        return
+
+    if current_harvests_count >= step_type.concurrency_limit:
+        logger.info("Maximum number of harvests currently in progress.")
+        return
+
+    if step_type.enabled:
+        amount = step_type.concurrency_limit - current_harvests_count
+        _trigger_new_harvests(amount, step_type)
+    else:
+        logger.info("Harvest step type is disabled. No new harvests will be triggered.")
+
+
+@shared_task(name="harvest", bind=True, ignore_result=True)
 def harvest(self, archive_id, step_id):
     """
     Run BagIt-Create to harvest data from upstream, preparing a
@@ -44,62 +90,77 @@ def harvest(self, archive_id, step_id):
         f"Starting harvest of Archive {archive_id} using BagIt Create {bic_version}"
     )
 
-    archive = Archive.objects.get(pk=archive_id)
     step = Step.objects.get(pk=step_id)
+    try:
+        result = _run_harvest(self, archive_id, step)
+    except Exception as err:
+        set_and_return_error(step, str(err))
+        return
 
-    size = archive.original_file_size
-    if not size:
-        logger.warning(
-            f"Archive {archive.id} does not have file size set, skipping size checks."
+    if result is None:
+        return
+
+    finalize(
+        self=self,
+        current_status=states.SUCCESS,
+        retval=result,
+        task_id=None,
+        args=[archive_id, step_id],
+        kwargs=None,
+        einfo=None,
+    )
+
+
+def _run_harvest(task, archive_id, step):
+    """
+    Returns the result of the harvest, or None if the harvest was not run
+    to completion (step not submitted for this task, or put back to waiting).
+    """
+    archive = Archive.objects.get(pk=archive_id)
+
+    with transaction.atomic():
+        harvest_step_type = StepType.objects.select_for_update().get(
+            name=StepName.HARVEST
         )
+        step.refresh_from_db()
+        if (
+            step.status != Status.SUBMITTED
+            or step.celery_task_id != task.request.id
+        ):
+            logger.warning(
+                f"Step {step.id} is in status {step.status} with task {step.celery_task_id}, not starting a harvest"
+            )
+            return None
+
+        size = archive.original_file_size
+        if not size:
+            logger.warning(
+                f"Archive {archive.id} does not have file size set, skipping size checks."
+            )
+        elif size > harvest_step_type.size_limit_bytes:
+            logger.warning(
+                f"Archive {archive.id} exceeds file size limit ({harvest_step_type.size_limit_bytes // (1024**3)}GB)."
+            )
+            step.set_failure_type(StepFailureType.SIZE_EXCEEDED)
+            return {
+                "status": 1,
+                "errormsg": "Record is too large to be harvested.",
+            }
+        elif harvest_step_type.current_size_bytes > harvest_step_type.size_limit_bytes:
+            logger.warning(
+                f"Archive {archive.id} exceeds aggregated file size limit "
+                f"({harvest_step_type.size_limit_bytes // (1024**3)}GB), waiting for capacity."
+            )
+            _set_harvest_waiting(
+                step,
+                {
+                    "status": 0,
+                    "message": "Aggregated file size limit reached, waiting to start harvesting",
+                },
+            )
+            return None
+
         _set_harvest_in_progress(step)
-    else:
-        retry = False
-        with transaction.atomic():
-            harvest_step_type = StepType.objects.select_for_update().get(
-                name=StepName.HARVEST
-            )
-            if size > harvest_step_type.size_limit_bytes:
-                logger.warning(
-                    f"Archive {archive.id} exceeds file size limit ({harvest_step_type.size_limit_bytes // (1024**3)}GB)."
-                )
-                step.set_failure_type(StepFailureType.SIZE_EXCEEDED)
-                return {
-                    "status": 1,
-                    "errormsg": "Record is too large to be harvested.",
-                }
-
-            if (
-                size + harvest_step_type.current_size_bytes
-                > harvest_step_type.size_limit_bytes
-            ):
-                logger.warning(
-                    f"Archive {archive.id} exceeds aggregated file size limit "
-                    f"({harvest_step_type.size_limit_bytes // (1024**3)}GB)."
-                )
-                if self.request.retries >= self.max_retries:
-                    step.set_failure_type(StepFailureType.AGGR_SIZE_EXCEEDED)
-                    return {
-                        "status": 1,
-                        "errormsg": "Max retries exceeded for aggregated file size limit exceeded.",
-                    }
-                step.set_status(Status.WAITING)
-                step.set_output_data(
-                    {
-                        "message": f"Retrying in {RETRY_INTERVAL_MINUTES} minutes (aggregated file size limit exceeded)",
-                    }
-                )
-                retry = True
-            else:
-                _set_harvest_in_progress(step)
-
-        if retry:
-            raise self.retry(
-                exc=Exception(
-                    f"Retrying in {RETRY_INTERVAL_MINUTES} minutes (aggregated file size limit exceeded)"
-                ),
-                countdown=RETRY_INTERVAL_MINUTES * 60,
-            )
 
     api_key = get_api_key_for_step(step)
 
@@ -127,8 +188,8 @@ def harvest(self, archive_id, step_id):
 
     logger.info(bagit_result)
 
-    if error_response := _handle_bagit_error(self, archive_id, step, bagit_result):
-        return error_response
+    if bagit_result["status"] == 1:
+        return _handle_bagit_error(archive_id, step, bagit_result)
 
     return _handle_successful_bagit(archive, bagit_result, sip_path)
 
@@ -222,6 +283,87 @@ def upload_cleanup(self):
             logger.error(f"Error deleting directory {dir_path}: {e}")
 
 
+def _check_in_progress_harvests():
+    time_limit_cutoff = timezone.now() - timedelta(
+        minutes=HARVEST_PROCESSING_TIME_LIMIT
+    )
+    timed_out_steps = Step.objects.filter(
+        step_name=StepName.HARVEST,
+        status__in=ACTIVE_HARVEST_STATUSES,
+        start_date__lt=time_limit_cutoff,
+    )
+    timed_out_count = sum(_handle_timed_out_harvest(step) for step in timed_out_steps)
+    if timed_out_count:
+        logger.info(f"Handled {timed_out_count} timed out harvests.")
+
+    return Step.objects.filter(
+        step_name=StepName.HARVEST, status__in=ACTIVE_HARVEST_STATUSES
+    ).count()
+
+
+def _trigger_new_harvests(amount, step_type):
+    waiting_steps = (
+        Step.objects.filter(
+            step_name=StepName.HARVEST,
+            status=Status.WAITING,
+            archive__last_step_id=models.F("pk"),
+        )
+        .filter(
+            models.Q(input_data_json__retry_after__isnull=True)
+            | models.Q(input_data_json__retry_after__lte=timezone.now().isoformat())
+        )
+        .select_related("archive")
+        .order_by("create_date")
+    )
+
+    available_size = step_type.size_limit_bytes - step_type.current_size_bytes
+    submitted_count = 0
+    for step in waiting_steps.iterator():
+        if submitted_count >= amount:
+            break
+        size = step.archive.original_file_size or 0
+        if size <= step_type.size_limit_bytes:
+            if size > available_size:
+                continue
+            available_size -= size
+        _submit_harvest(step)
+        submitted_count += 1
+
+    if submitted_count:
+        logger.info(f"Submitted {submitted_count} new harvests.")
+    else:
+        logger.info("No new harvests: no waiting harvest steps can be started.")
+
+
+def _submit_harvest(step):
+    task_id = str(uuid.uuid4())
+    step.set_task(task_id)
+    step.set_start_date()
+    step.set_status(Status.SUBMITTED)
+    harvest.apply_async(args=(step.archive_id, step.id), task_id=task_id)
+
+
+def _handle_timed_out_harvest(step):
+    with transaction.atomic():
+        step = Step.objects.select_for_update().get(pk=step.id)
+        if step.status not in ACTIVE_HARVEST_STATUSES:
+            return False
+
+        logger.warning(
+            f"Harvest of Archive {step.archive_id} exceeded the processing time limit ({HARVEST_PROCESSING_TIME_LIMIT} mins)."
+        )
+        if step.celery_task_id:
+            app.control.revoke(step.celery_task_id, terminate=True)
+
+        if not _retry_harvest(step, "processing time limit reached"):
+            set_and_return_error(
+                step,
+                f"Max retries exceeded for harvesting Archive {step.archive_id}. Details: Harvest processing time limit reached.",
+                failure_type=StepFailureType.TIMEOUT,
+            )
+    return True
+
+
 def _set_harvest_in_progress(step):
     """
     Set the step in progress and clear output data left over from a previous retry attempt.
@@ -230,63 +372,83 @@ def _set_harvest_in_progress(step):
     step.set_output_data({})
 
 
-def _handle_bagit_error(task, archive_id, step, bagit_result):
+def _set_harvest_waiting(step, output_data):
+    step.set_status(Status.WAITING)
+    step.set_start_date(reset=True)
+    step.set_output_data(output_data)
+
+
+def _get_retry_count(step):
+    return (step.input_data_json or {}).get("retry_count", 0)
+
+
+def _retry_harvest(step, reason, details=None):
+    retry_count = _get_retry_count(step)
+    if retry_count >= HARVEST_MAX_RETRY_COUNT:
+        logger.info(
+            f"Quitting retrying harvest of Archive {step.archive_id} after {retry_count} attempts"
+        )
+        return False
+
+    delay_minutes = HARVEST_RETRY_BASE_MINUTES * 2**retry_count
+    retry_after = timezone.now() + timedelta(minutes=delay_minutes)
+    logger.info(
+        f"Retrying harvest of Archive {step.archive_id} in {delay_minutes} minutes (attempt {retry_count + 1})"
+    )
+    step.set_input_data_field("retry_count", retry_count + 1)
+    step.set_input_data_field("retry_after", retry_after.isoformat())
+    output_data = {
+        "status": 0,
+        "message": f"Retrying in {delay_minutes} minutes ({reason})",
+    }
+    if details:
+        output_data["details"] = details
+    _set_harvest_waiting(step, output_data)
+    return True
+
+
+def _handle_bagit_error(archive_id, step, bagit_result):
     """
-    Checks the bagit_result for errors and handles retries for specific HTTP error codes.
-    Raises task.retry if a retry is initiated.
-    Returns an error dict if max retries is hit or error is not retryable.
+    Handles a failed bagit_result, retrying for specific HTTP error codes.
+    Returns None if a retry is initiated (step put back to waiting),
+    otherwise an error dict (max retries hit or error is not retryable).
     """
-    if bagit_result["status"] == 1:
-        error_msg = str(bagit_result["errormsg"])
-        step_failure_type = None
-        retry = False
-        retry_codes = {
-            "429": "Rate limit exceeded.",
-            "408": "Request timeout.",
-            "502": "Bad gateway",
-            "503": "Service unavailable",
-            "504": "Gateway timeout",
-        }
-        if "Metadata request was redirected" in error_msg:
-            logger.warning(
-                f"Archive {archive_id}: URL was redirected; skipping download."
-            )
-            step.set_failure_type(StepFailureType.HTTP_REDIRECT)
-            return {"status": 1, "errormsg": error_msg}
-        elif any(key in error_msg for key in retry_codes):
-            code = next(key for key in retry_codes if key in error_msg)
-            logger.warning(retry_codes[code])
-            step_failure_type = get_failure_type_from_status_code(code)
-            retry = True
-
-        if retry:
-            if task.request.retries >= task.max_retries:
-                message = f"Max retries exceeded for harvesting Archive {archive_id}. Details: {error_msg}"
-                logger.error(message)
-                step.set_failure_type(step_failure_type)
-                return {"status": 1, "errormsg": message}
-
-            step.set_status(Status.WAITING)
-            step.set_output_data(
-                {
-                    "status": 0,
-                    "message": f"Retrying in {RETRY_INTERVAL_MINUTES} minutes (bagit-create error)",
-                    "details": error_msg,
-                }
-            )
-            raise task.retry(
-                exc=Exception(error_msg), countdown=RETRY_INTERVAL_MINUTES * 60
-            )
-
-        match = re.search(r"HTTP\s+(\d+)", error_msg)
-        if match:
-            step_failure_type = get_failure_type_from_status_code(match.group(1))
-            step.set_failure_type(step_failure_type)
-
-        logger.warning(f"Harvesting error for Archive {archive_id}: {error_msg}")
+    error_msg = str(bagit_result["errormsg"])
+    step_failure_type = None
+    retry = False
+    retry_codes = {
+        "429": "Rate limit exceeded.",
+        "408": "Request timeout.",
+        "502": "Bad gateway",
+        "503": "Service unavailable",
+        "504": "Gateway timeout",
+    }
+    if "Metadata request was redirected" in error_msg:
+        logger.warning(f"Archive {archive_id}: URL was redirected; skipping download.")
+        step.set_failure_type(StepFailureType.HTTP_REDIRECT)
         return {"status": 1, "errormsg": error_msg}
+    elif any(key in error_msg for key in retry_codes):
+        code = next(key for key in retry_codes if key in error_msg)
+        logger.warning(retry_codes[code])
+        step_failure_type = get_failure_type_from_status_code(code)
+        retry = True
 
-    return
+    if retry:
+        if _retry_harvest(step, "bagit-create error", error_msg):
+            return None
+
+        message = f"Max retries exceeded for harvesting Archive {archive_id}. Details: {error_msg}"
+        logger.error(message)
+        step.set_failure_type(step_failure_type)
+        return {"status": 1, "errormsg": message}
+
+    match = re.search(r"HTTP\s+(\d+)", error_msg)
+    if match:
+        step_failure_type = get_failure_type_from_status_code(match.group(1))
+        step.set_failure_type(step_failure_type)
+
+    logger.warning(f"Harvesting error for Archive {archive_id}: {error_msg}")
+    return {"status": 1, "errormsg": error_msg}
 
 
 def _handle_successful_bagit(archive, bagit_result, sip_path=None):

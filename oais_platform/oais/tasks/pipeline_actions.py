@@ -22,19 +22,11 @@ from oais_platform.oais.tasks.utils import create_step
 logger = get_task_logger(__name__)
 
 
-def dispatch_task(
-    step_type,
-    archive_id,
-    step_id,
-    return_signature=False,
-):
-    sig = app.signature(step_type.task_name, args=(archive_id, step_id))
-    if return_signature:
-        return sig
-    return sig.delay()
+def dispatch_task(step_type, archive_id, step_id):
+    return app.signature(step_type.task_name, args=(archive_id, step_id)).delay()
 
 
-def run_step(step, archive_id, return_signature=False):
+def run_step(step, archive_id):
     """
     Execute the given Step by spawning a Celery tasks for it
 
@@ -51,7 +43,11 @@ def run_step(step, archive_id, return_signature=False):
         archive.set_last_step(step.id)
 
     # Skip steps started by manager tasks
-    if step.step_type.name in [StepName.PUSH_TO_CTA, StepName.ARCHIVE]:
+    if step.step_type.name in [
+        StepName.PUSH_TO_CTA,
+        StepName.ARCHIVE,
+        StepName.HARVEST,
+    ]:
         return step, None
 
     # Set step execution start date
@@ -72,12 +68,12 @@ def run_step(step, archive_id, return_signature=False):
         )
         return step, None
 
-    res = dispatch_task(step.step_type, archive_id, step.id, return_signature)
+    res = dispatch_task(step.step_type, archive_id, step.id)
 
     return step, res
 
 
-def execute_pipeline(archive_id, force_continue=False, return_signature=False):
+def execute_pipeline(archive_id, force_continue=False):
 
     with transaction.atomic():
         archive = Archive.objects.select_for_update().get(pk=archive_id)
@@ -108,7 +104,7 @@ def execute_pipeline(archive_id, force_continue=False, return_signature=False):
             return None, None
 
     if step.status == Status.WAITING:
-        return run_step(step, archive.id, return_signature)
+        return run_step(step, archive.id)
 
 
 def _create_retry_step(
