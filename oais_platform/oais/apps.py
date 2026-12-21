@@ -27,7 +27,7 @@ class OaisConfig(AppConfig):
                     FTS_GRID_CERT_KEY,
                 )
             except Exception as e:
-                logging.warning(f"Couldn't initialize the FTS client: {e}")
+                logging.error(f"Couldn't initialize the FTS client: {e}")
 
     def get_fts_client(self):
         if not hasattr(self, "fts"):
