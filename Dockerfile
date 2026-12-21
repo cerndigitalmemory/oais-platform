@@ -69,7 +69,7 @@ COPY ./requirements.txt /requirements.txt
 RUN pip3 install wheel && pip3 install -r /requirements.txt
 
 COPY docker/carepo.repo /etc/yum.repos.d/
-RUN dnf install -y ca_CERN-Root-2 ca_CERN-GridCA && dnf clean -y all
+RUN dnf install -y ca_CERN-Root-2 ca_CERN-GridCA ca_CERN-Root-3 ca_CERN-GridCA-2 && dnf clean -y all
 
 RUN mkdir /oais_platform
 COPY . /oais_platform/
