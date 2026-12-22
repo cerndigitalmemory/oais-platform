@@ -139,6 +139,7 @@ def push_to_cta(self, archive_id, step_id):
             )
 
     except Exception as e:
+        logger.warning(f"Failed to start FTS transfer: {e}")
         output_data = {}
         output_data["retry_count"] = _get_retry_count(step)
         failure_type = None
